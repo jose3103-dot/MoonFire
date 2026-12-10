@@ -29,6 +29,7 @@ from strategy import NY, RTH_CLOSE_MIN, RTH_OPEN_MIN
 BASE = "https://datafeed.dukascopy.com/datafeed"
 CACHE = Path(__file__).resolve().parent / "cache" / "dukascopy"
 POINT = {"USATECHIDXUSD": 1000.0, "USA500IDXUSD": 1000.0}
+STATS = {"requests": 0, "throttled": 0}
 
 
 def day_url(instrument: str, day: pd.Timestamp, side: str = "BID") -> str:
@@ -36,15 +37,16 @@ def day_url(instrument: str, day: pd.Timestamp, side: str = "BID") -> str:
     return f"{BASE}/{instrument}/{day.year}/{day.month - 1:02d}/{day.day:02d}/{side}_candles_min_1.bi5"
 
 
-def fetch_day(instrument: str, day: pd.Timestamp, delay: float = 0.7, max_tries: int = 7) -> bytes:
+def fetch_day(instrument: str, day: pd.Timestamp, delay: float = 2.0, max_tries: int = 10) -> bytes:
     """Return raw .bi5 bytes for one UTC day (b'' if the feed has no file). Cached on disk."""
     path = CACHE / instrument / f"{day:%Y-%m-%d}_BID.bi5"
     if path.exists():
         return path.read_bytes()
     url = day_url(instrument, day)
-    wait = 5.0
+    wait = 10.0
     for _ in range(max_tries):
         time.sleep(delay)
+        STATS["requests"] += 1
         try:
             with urllib.request.urlopen(url, timeout=30) as r:
                 data = r.read()
@@ -54,6 +56,7 @@ def fetch_day(instrument: str, day: pd.Timestamp, delay: float = 0.7, max_tries:
                 data = b""
                 break
             if e.code in (429, 500, 502, 503, 504):
+                STATS["throttled"] += 1
                 time.sleep(wait)
                 wait = min(wait * 2, 120)
                 continue
@@ -103,9 +106,10 @@ def build(instrument: str, start, end, delay: float) -> pd.DataFrame:
             close_min = close_t.hour * 60 + close_t.minute
             df = df[(tod >= RTH_OPEN_MIN) & (tod < min(RTH_CLOSE_MIN, close_min)) & (df["volume"] > 0)]
             parts.append(df)
-        if (k + 1) % 50 == 0:
+        if (k + 1) % 10 == 0:
             rate = (k + 1) / (time.time() - t0)
-            print(f"  {day:%Y-%m-%d}  {k + 1}/{len(sessions)} days  ({rate:.1f}/s)", file=sys.stderr)
+            print(f"  {day:%Y-%m-%d}  {k + 1}/{len(sessions)} days  ({rate * 60:.1f}/min, "
+                  f"{STATS['throttled']}/{STATS['requests']} requests throttled)", file=sys.stderr, flush=True)
     return pd.concat(parts).sort_index() if parts else pd.DataFrame()
 
 
@@ -115,7 +119,7 @@ def main(argv=None) -> int:
     ap.add_argument("--start", default="2021-01-01")
     ap.add_argument("--end", default=str((pd.Timestamp.now(tz=NY) - pd.Timedelta(days=1)).date()))
     ap.add_argument("--out", default="data/NDX_1m.csv")
-    ap.add_argument("--delay", type=float, default=0.7, help="seconds between requests")
+    ap.add_argument("--delay", type=float, default=2.0, help="seconds between requests")
     args = ap.parse_args(argv)
     df = build(args.instrument, args.start, args.end, args.delay)
     if df.empty:
