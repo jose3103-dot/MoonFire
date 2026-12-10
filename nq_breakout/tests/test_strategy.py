@@ -220,3 +220,75 @@ def test_prior_day_vix_filter_uses_previous_close_only():
     nxt = sessions[21]
     assert (sig.loc[sig["session"] == nxt, "vix_prior"] == 5.0).all()
     assert not sig.loc[sig["session"] == nxt, ["long_entry", "short_entry"]].any().any()
+
+
+# --------------------------------------------------------------------------- live scanner == backtest
+
+def _day_with_trades(cfg, min_trades=2):
+    """Synthetic data whose LAST session (of exactly 25) has >= min_trades backtest trades."""
+    from live_signal import LOOKBACK_SESSIONS
+    for seed in range(200):
+        raw = make_bars("2026-10-01", "2026-11-30", seed=seed)
+        bars = prepare_bars(raw)
+        keep = bars["session"].unique()[-LOOKBACK_SESSIONS:]
+        bars = bars[bars["session"].isin(keep)]
+        sig = generate_signals(bars, cfg, prepared=True)
+        tr = run_backtest(sig, cfg, "QQQ", 0.02)
+        day = bars["session"].iloc[-1]
+        today = tr[tr["entry_time"].dt.tz_localize(None).dt.normalize() == day]
+        if len(today) >= min_trades:
+            return raw, bars, today, day
+    raise RuntimeError("no seed produced a multi-trade day")
+
+
+def test_simulate_trade_left_open_when_session_incomplete():
+    o, h, l, c, atr, tod, _ = _session([(100, 100.5, 99.8, 100.2), (100.2, 101.0, 100.0, 100.8)])
+    tr = simulate_trade(o, h, l, c, atr, tod, 0, len(o), "long", 1.0, StrategyConfig(exit_mode="hold"), 0.0,
+                        session_complete=False)
+    assert tr.exit_reason == "open" and tr.exit_idx == 1
+    assert tr.stop_now == pytest.approx(98.0)
+    assert tr.r == pytest.approx((100.8 - 100.0) / 2.0)
+
+
+def test_live_scanner_paper_log_matches_backtest_with_feed_lag(tmp_path):
+    from live_signal import append_paper_log, evaluate, grade_row, paper_rows
+    cfg = StrategyConfig(exit_mode="scaleout")
+    raw, bars, bt, day = _day_with_trades(cfg)
+    log = tmp_path / "paper.csv"
+    times = pd.date_range(f"{day:%Y-%m-%d} 09:35", f"{day:%Y-%m-%d} 16:05", freq="5min", tz=NY)
+    states = []
+    for k, now in enumerate(times):
+        if k % 3 == 1:  # skip every 3rd scan: simulates a lagging feed / missed cron run
+            continue
+        r = evaluate("QQQ", raw[raw.index < now], now, cfg, None, None, 0.02, verify=False)
+        states.append((now, r))
+        for row in paper_rows(r, cfg, now):
+            append_paper_log(log, row)
+    logged = pd.read_csv(log, dtype=str)
+    expected = [f"QQQ|{t.isoformat()}|{s}" for t, s in zip(bt["signal_time"], bt["side"])]
+    assert sorted(logged["signal_id"]) == sorted(expected)  # one row per backtest trade, nothing extra
+
+    # while a backtest trade is open, the scanner reports IN POSITION and never an actionable signal
+    for now, r in states:
+        live_open = [x for _, x in bt.iterrows() if x["entry_time"] < now <= x["exit_time"]]
+        if live_open:
+            assert r["open_trade"] is not None and r["side"] is None
+            assert r["open_trade"]["entry_time"] == live_open[0]["entry_time"]
+
+    # grading the logged rows after the close reproduces backtest R exactly
+    sess_bars = bars[bars["session"] == day]
+    for _, x in bt.iterrows():
+        row = logged[logged["signal_id"] == f"QQQ|{x['signal_time'].isoformat()}|{x['side']}"].iloc[0].to_dict()
+        g = grade_row(row, sess_bars, cfg, 0.02)
+        assert g["r_multiple"] == pytest.approx(round(x["r"], 3), abs=2e-3)
+        assert g["exit_reason"] == x["exit_reason"]
+
+
+def test_live_scanner_closes_session_after_silence():
+    from live_signal import SILENT_MINUTES, evaluate
+    cfg = StrategyConfig(exit_mode="hold")
+    raw = make_bars("2026-10-01", "2026-11-27", half_days=("2026-11-27",))
+    now = pd.Timestamp("2026-11-27 13:00", tz=NY) + pd.Timedelta(minutes=SILENT_MINUTES)
+    r = evaluate("QQQ", raw, now, cfg, None, None, 0.02, verify=False)
+    assert r["session_complete"] and r["closed_by_silence"] and r["open_trade"] is None
+    assert r["side"] is None

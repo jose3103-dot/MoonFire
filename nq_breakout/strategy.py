@@ -318,16 +318,21 @@ class TradeResult:
     r: float
     partial_idx: Optional[int] = None
     partial_price: Optional[float] = None
+    stop_now: float = float("nan")  # active stop after the last processed bar
 
 
 def simulate_trade(o, h, l, c, atr, tod, entry_idx: int, end_idx: int, side: str, atr_signal: float,
-                   cfg: StrategyConfig, slippage: float) -> Optional[TradeResult]:
+                   cfg: StrategyConfig, slippage: float, session_complete: bool = True) -> Optional[TradeResult]:
     """Manage one position from the open of ``entry_idx`` through session end (``end_idx`` exclusive).
 
     Intrabar ordering is conservative: within a bar the stop is checked before any target,
     and after a partial fill the breakeven stop is checked against the same bar's range.
     Hard exit at the OPEN of the first bar at/after cfg.exit_time; if the session has no such
     bar (half-day / missing data) the position is closed at the CLOSE of the session's last bar.
+
+    ``session_complete=False`` (live use): the bars end at the latest completed bar of a session
+    that is still trading, so no last-bar exit is forced. A position still open after the last bar
+    is returned with exit_reason="open", exit_price = last close (mark) and r = unrealized R.
     """
     d = 1.0 if side == "long" else -1.0
     exit_min = hhmm(cfg.exit_time)
@@ -348,11 +353,10 @@ def simulate_trade(o, h, l, c, atr, tod, entry_idx: int, end_idx: int, side: str
     stop_kind = "stop"
 
     def close_all(px, j, reason):
-        nonlocal pnl, wsum
         pnl_total = pnl + remaining * (px - entry) * d
         avg = wsum + remaining * px
         return TradeResult(side, entry_idx, j, entry, stop_init, target, risk, px, avg, reason,
-                           pnl_total / risk, partial_idx, partial_price)
+                           pnl_total / risk, partial_idx, partial_price, stop)
 
     for j in range(entry_idx, end_idx):
         if tod[j] >= exit_min:
@@ -387,15 +391,20 @@ def simulate_trade(o, h, l, c, atr, tod, entry_idx: int, end_idx: int, side: str
                     stop = trail
                     stop_kind = "trail_stop"
         # 4) half-day / last-bar forced exit
-        if j == end_idx - 1:
+        if j == end_idx - 1 and session_complete:
             return close_all(c[j] - d * slippage, j, "session_end")
-    return None  # unreachable
+    return close_all(c[end_idx - 1], end_idx - 1, "open")  # live: still in the trade
 
 
 # --------------------------------------------------------------------------- backtest
 
-def run_backtest(sig: pd.DataFrame, cfg: StrategyConfig, ticker: str, slippage: float) -> pd.DataFrame:
-    """sig: output of generate_signals/apply_rules. Max one open position per ticker."""
+def run_backtest(sig: pd.DataFrame, cfg: StrategyConfig, ticker: str, slippage: float,
+                 last_session_complete: bool = True) -> pd.DataFrame:
+    """sig: output of generate_signals/apply_rules. Max one open position per ticker.
+
+    ``last_session_complete=False`` is for live replay: the final session is still trading, so a
+    trade alive at its last bar is reported with exit_reason="open" instead of being closed.
+    """
     o = sig["open"].to_numpy(float)
     h = sig["high"].to_numpy(float)
     l = sig["low"].to_numpy(float)
@@ -407,14 +416,16 @@ def run_backtest(sig: pd.DataFrame, cfg: StrategyConfig, ticker: str, slippage: 
     idx = sig.index
     exit_min = hhmm(cfg.exit_time)
     rows = []
-    for s, e in session_bounds(sig["session"].to_numpy()):
+    bounds = session_bounds(sig["session"].to_numpy())
+    for k, (s, e) in enumerate(bounds):
+        complete = last_session_complete or k < len(bounds) - 1
         i = s
         while i < e - 1:
             if le[i] or se[i]:
                 if tod[i + 1] >= exit_min:
                     break
                 side = "long" if le[i] else "short"
-                tr = simulate_trade(o, h, l, c, atr, tod, i + 1, e, side, atr[i], cfg, slippage)
+                tr = simulate_trade(o, h, l, c, atr, tod, i + 1, e, side, atr[i], cfg, slippage, complete)
                 if tr is not None:
                     rows.append({
                         "ticker": ticker, "side": side,
@@ -423,12 +434,13 @@ def run_backtest(sig: pd.DataFrame, cfg: StrategyConfig, ticker: str, slippage: 
                         "risk": tr.risk, "partial_time": idx[tr.partial_idx] if tr.partial_idx is not None else pd.NaT,
                         "partial_price": tr.partial_price, "exit_price": tr.exit_price,
                         "avg_exit_price": tr.avg_exit_price, "exit_reason": tr.exit_reason, "r": tr.r,
+                        "stop_now": tr.stop_now,
                     })
                     i = max(tr.exit_idx, i + 1)  # can re-arm on the close of the exit bar
                     continue
             i += 1
     cols = ["ticker", "side", "signal_time", "entry_time", "exit_time", "entry_price", "stop", "target", "risk",
-            "partial_time", "partial_price", "exit_price", "avg_exit_price", "exit_reason", "r"]
+            "partial_time", "partial_price", "exit_price", "avg_exit_price", "exit_reason", "r", "stop_now"]
     return pd.DataFrame(rows, columns=cols)
 
 

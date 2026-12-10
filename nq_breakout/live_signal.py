@@ -21,8 +21,8 @@ import numpy as np
 import pandas as pd
 
 from data import DataError, get_daily_close, get_intraday, get_vix
-from strategy import (NY, StrategyConfig, default_slippage, fmt_min, generate_signals, hhmm,
-                      prepare_bars, session_bounds, simulate_trade, verify_no_lookahead)
+from strategy import (NY, StrategyConfig, default_slippage, generate_signals, hhmm, prepare_bars,
+                      run_backtest, simulate_trade, verify_no_lookahead)
 
 PAPER_COLS = ["signal_id", "logged_at", "ticker", "side", "signal_bar", "entry_time", "entry_price",
               "entry_is_estimate", "stop", "target", "risk", "atr", "signal_close", "vix_prior",
@@ -30,6 +30,7 @@ PAPER_COLS = ["signal_id", "logged_at", "ticker", "side", "signal_bar", "entry_t
               "avg_exit_price", "exit_reason", "r_multiple", "graded_at"]
 
 LOOKBACK_SESSIONS = 25
+SILENT_MINUTES = 30  # no new bar for this long during RTH => treat the session as closed (early close / outage)
 
 
 def fnum(x, nd=2) -> str:
@@ -143,8 +144,28 @@ def evaluate(ticker: str, raw_bars: pd.DataFrame, now: pd.Timestamp, cfg: Strate
     last = sig.iloc[-1]
     t = sig.index[-1]
     out = {"ticker": ticker, "bar": t, "row": last, "sig": sig, "n_sessions": len(sessions[-LOOKBACK_SESSIONS:])}
-    side = "long" if last["long_entry"] else "short" if last["short_entry"] else None
+
+    # Replay the latest session with the backtest engine: the strategy's position state is whatever
+    # the backtest would hold right now. Every completed bar is checked, so a bar that a lagging feed
+    # published late (and a 5-minute scan schedule never saw as "latest") is still traded.
+    sess = last["session"]
+    silent_min = (now - (t + pd.Timedelta(minutes=5))).total_seconds() / 60
+    by_clock = sess < now.tz_localize(None).normalize() or (now.hour * 60 + now.minute) >= 16 * 60
+    session_complete = by_clock or silent_min >= SILENT_MINUTES
+    out["session_complete"] = session_complete
+    out["closed_by_silence"] = session_complete and not by_clock
+    today = sig[sig["session"] == sess]
+    trades = run_backtest(today, cfg, ticker, slippage, last_session_complete=session_complete)
+    out["trades_today"] = trades
+    open_tr = trades[trades["exit_reason"] == "open"]
+    out["open_trade"] = open_tr.iloc[-1] if len(open_tr) else None
+
+    sig_side = "long" if last["long_entry"] else "short" if last["short_entry"] else None
+    next_tod = t.hour * 60 + t.minute + 5
+    side = sig_side if (sig_side and out["open_trade"] is None and not session_complete
+                        and next_tod < hhmm(cfg.exit_time)) else None
     out["side"] = side
+    out["suppressed_side"] = sig_side if sig_side and not side else None
     out["raw_side"] = "long" if last["long_raw"] else "short" if last["short_raw"] else None
     # next-bar open: known once that bar has started (live partial bar, or replay)
     nxt = t + pd.Timedelta(minutes=5)
@@ -172,7 +193,13 @@ def print_report(r: dict, cfg: StrategyConfig, now: pd.Timestamp, live: bool) ->
     t = r["bar"]
     c = x["close"]
     side = r["side"]
-    title = "LONG SIGNAL" if side == "long" else "SHORT SIGNAL" if side == "short" else "NO SIGNAL"
+    ot = r.get("open_trade")
+    if side:
+        title = f"{side.upper()} SIGNAL"
+    elif ot is not None:
+        title = f"IN {ot['side'].upper()}"
+    else:
+        title = "NO SIGNAL"
     stale = t.normalize() != now.normalize()
     print("=" * 78)
     print(f"{r['ticker']:<6} {title:<13} bar {t:%Y-%m-%d %H:%M} ET (closed {t + pd.Timedelta(minutes=5):%H:%M})"
@@ -220,8 +247,9 @@ def print_report(r: dict, cfg: StrategyConfig, now: pd.Timestamp, live: bool) ->
         flags.append("SKIP DATE (no entries today)")
     if flags:
         print(f"  Filters: {', '.join(flags)}")
-    if r["raw_side"] and not side:
+    if r["raw_side"] and not r["row"]["long_entry"] and not r["row"]["short_entry"]:
         print(f"  Raw {r['raw_side'].upper()} setup present but blocked by filters")
+    print_state(r, cfg)
     if side:
         est = " (est. from signal close; next bar not open yet)" if r["entry_is_estimate"] else " (next-bar open + slippage)"
         print("-" * 78)
@@ -234,6 +262,60 @@ def print_report(r: dict, cfg: StrategyConfig, now: pd.Timestamp, live: bool) ->
               f"{'PASS' if r['lookahead_ok'] else 'FAIL'}")
         for m in r["lookahead_msgs"][:5]:
             print(f"    {m}")
+
+
+def print_state(r: dict, cfg: StrategyConfig) -> None:
+    """Position state from replaying the latest session (max 1 position, same rules as backtest)."""
+    print("-" * 78)
+    if r.get("closed_by_silence"):
+        print(f"  note: no new bar for {SILENT_MINUTES}+ min - treating session as closed "
+              "(early close or feed outage); open trades closed at last bar")
+    ot = r.get("open_trade")
+    if ot is None:
+        print("  STATE  FLAT")
+    else:
+        d = 1 if ot["side"] == "long" else -1
+        mgmt = "initial stop"
+        if pd.notna(ot["partial_time"]):
+            mgmt = f"breakeven - 1/3 sold {ot['partial_time']:%H:%M} @ {fnum(ot['partial_price'], 4)}"
+        elif cfg.exit_mode == "baseline" and d * (ot["stop_now"] - ot["stop"]) > 1e-12:
+            mgmt = "trailing"
+        print(f"  STATE  IN {ot['side'].upper()} since {ot['entry_time']:%H:%M} ET (signal bar "
+              f"{ot['signal_time']:%H:%M}) @ {fnum(ot['entry_price'], 4)}")
+        print(f"         stop now {fnum(ot['stop_now'], 4)} ({mgmt})   target {fnum(ot['target'], 4)}   "
+              f"mark {fnum(ot['exit_price'], 4)} = {ot['r']:+.2f}R unrealized")
+        print(f"         exit by {cfg.exit_time} ET")
+    tr = r.get("trades_today")
+    if tr is not None and len(tr):
+        print(f"  Today (replay, {cfg.exit_mode}, max 1 position):")
+        for _, x in tr.iterrows():
+            res = "OPEN" if x["exit_reason"] == "open" else \
+                f"{x['exit_reason']} {x['exit_time']:%H:%M} @ {fnum(x['avg_exit_price'], 4)} = {x['r']:+.2f}R"
+            print(f"    {x['entry_time']:%H:%M} {x['side'].upper():<5} @ {fnum(x['entry_price'], 4)} -> {res}")
+    if r.get("suppressed_side"):
+        why = "already in a position (max 1)" if ot is not None else "session closed / too late to enter"
+        print(f"  {r['suppressed_side'].upper()} signal on this bar not actionable: {why}")
+
+
+def trade_paper_row(ticker: str, x: pd.Series, sig: pd.DataFrame, cfg: StrategyConfig, now: pd.Timestamp) -> dict:
+    """Paper-log row for a trade found by the session replay (entry already filled)."""
+    s = sig.loc[x["signal_time"]]
+    return {
+        "signal_id": f"{ticker}|{x['signal_time'].isoformat()}|{x['side']}",
+        "logged_at": now.isoformat(), "ticker": ticker, "side": x["side"],
+        "signal_bar": x["signal_time"].isoformat(), "entry_time": x["entry_time"].isoformat(),
+        "entry_price": round(x["entry_price"], 4), "entry_is_estimate": False,
+        "stop": round(x["stop"], 4), "target": round(x["target"], 4), "risk": round(x["risk"], 4),
+        "atr": round(float(s["atr"]), 6), "signal_close": round(float(s["close"]), 4),
+        "vix_prior": "" if pd.isna(s["vix_prior"]) else round(float(s["vix_prior"]), 2), "status": "OPEN",
+    }
+
+
+def paper_rows(r: dict, cfg: StrategyConfig, now: pd.Timestamp) -> list[dict]:
+    rows = [trade_paper_row(r["ticker"], x, r["sig"], cfg, now) for _, x in r["trades_today"].iterrows()]
+    if r["side"]:
+        rows.append(paper_row(r, now))
+    return rows
 
 
 def paper_row(r: dict, now: pd.Timestamp) -> dict:
@@ -302,10 +384,11 @@ def main(argv=None) -> int:
         print_report(r, cfg, now, live)
         if r.get("lookahead_ok") is False:
             rc = 3
-        if args.paper_log and r["side"]:
-            row = paper_row(r, now)
-            wrote = append_paper_log(Path(args.paper_log), row)
-            print(f"  Paper log: {'logged' if wrote else 'duplicate, not logged'} -> {args.paper_log}")
+        if args.paper_log:
+            rows = paper_rows(r, cfg, now)
+            if rows:
+                new = sum(append_paper_log(Path(args.paper_log), row) for row in rows)
+                print(f"  Paper log: {new} new, {len(rows) - new} already logged -> {args.paper_log}")
     print("=" * 78)
     return rc
 

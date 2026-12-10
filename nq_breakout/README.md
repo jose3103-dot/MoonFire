@@ -5,7 +5,7 @@ Free, zero-API-key backtester and live 5-minute signal scanner. Data: Yahoo Fina
 ```bash
 cd nq_breakout
 pip install -r requirements.txt
-python -m pytest -q                 # 14 unit tests
+python -m pytest -q                 # 17 unit tests
 python backtest.py                  # V1-V5 comparison on max free 5m history (~60 days)
 python live_signal.py               # evaluate latest completed 5m bar for QQQ + NQ=F
 ```
@@ -68,12 +68,15 @@ CSV input: one datetime column (`datetime`/`timestamp`/`date`/…) or separate `
 python live_signal.py --tickers QQQ NQ=F
 python live_signal.py --long-only --trend-50dma --min-vix 14 --cutoff 13:30
 python live_signal.py --asof "2026-12-08 09:45"           # replay: bar 09:40 just closed
-python live_signal.py --paper-log                         # append to paper_trades.csv, deduped by ticker|bar|side
+python live_signal.py --paper-log                         # log every replayed trade + new signal, deduped by ticker|bar|side
 python live_signal.py --grade                             # after 16:00 ET: grade OPEN rows
 python live_signal.py --skip-dates 2026-12-16             # FOMC day: show checklist, no entries
 ```
 
 - The scanner loads about 40 calendar days of 5m bars and evaluates the last 25 sessions, so the 14-session band is exact. It only uses bars that have fully closed.
+- **Position state = backtest state.** Each run replays today's session with the backtest engine (max 1 position, same exits). It prints `STATE FLAT` or `STATE IN LONG/SHORT` with the current stop, partial status and unrealized R, plus a list of today's trades. A new LONG/SHORT SIGNAL is shown only when the replay is flat. A repeat signal while in a position is reported as not actionable.
+- **Lag-proof.** Every completed bar is replayed, not just the newest one. A signal on a bar that Yahoo published late, or that a skipped 5-minute run never saw, still becomes a trade in the replay and in the paper log.
+- If no new bar arrives for 30+ minutes during RTH, the session is treated as closed (early close or feed outage), and any open replay trade is closed at the last bar.
 - Entry price is the next bar's actual open once that bar has started. Otherwise it is estimated from the signal close and flagged as an estimate.
 - `--grade` replays each OPEN paper trade with the scale-out rules (stop, +1.5R partial, breakeven, 15:55 or last-bar exit). It writes the fill, partial, final exit, average exit price, exit reason and R back to the CSV.
 
