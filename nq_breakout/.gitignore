@@ -1,0 +1,5 @@
+cache/
+results/
+paper_trades.csv
+__pycache__/
+.pytest_cache/
