@@ -292,3 +292,104 @@ def test_live_scanner_closes_session_after_silence():
     r = evaluate("QQQ", raw, now, cfg, None, None, 0.02, verify=False)
     assert r["session_complete"] and r["closed_by_silence"] and r["open_trade"] is None
     assert r["side"] is None
+
+
+# --------------------------------------------------------------------------- research: gap variants
+
+@pytest.mark.parametrize("kw", [dict(gap_mode="neutralize"), dict(gap_mode="session"), dict(band_gap_adjust=True),
+                                dict(gap_mode="neutralize", band_gap_adjust=True)])
+def test_gap_variants_have_zero_lookahead(kw):
+    ok, mism = verify_no_lookahead(make_bars(), StrategyConfig(**kw), n_checks=40, seed=2)
+    assert ok, mism[:5]
+
+
+def test_gap_neutralize_removes_overnight_gap_from_indicators():
+    bars = prepare_bars(make_bars())
+    base = generate_signals(bars, StrategyConfig(), prepared=True)
+    neu = generate_signals(bars, StrategyConfig(gap_mode="neutralize"), prepared=True)
+    # within a session after warm-up, neutralized indicators differ only by what crossed the gap
+    first_bars = neu.groupby("session").head(1).iloc[1:]
+    # at each session's first bar the neutral channel sits around the open (gap removed)...
+    dist_neu = (first_bars["open"] - first_bars["chan_hi"]).abs().median()
+    dist_base = (base.loc[first_bars.index, "open"] - base.loc[first_bars.index, "chan_hi"]).abs().median()
+    assert dist_neu < dist_base
+    # ...and a price series with zero intraday movement but big gaps has ER == 0 when neutralized
+    flat = bars.copy()
+    for k, (sess, g) in enumerate(flat.groupby("session")):
+        flat.loc[g.index, ["open", "high", "low", "close"]] = 100.0 + 5.0 * k
+    er_neu = generate_signals(flat, StrategyConfig(gap_mode="neutralize"), prepared=True)["er"].dropna()
+    er_base = generate_signals(flat, StrategyConfig(), prepared=True)["er"].dropna()
+    assert (er_neu == 0).all() and (er_base > 0.99).any()
+
+
+def test_session_mode_needs_intraday_history():
+    sig = generate_signals(make_bars(), StrategyConfig(gap_mode="session"), prepared=False)
+    early = sig[sig["tod"] < hhmm("10:10")]
+    assert early["chan_hi"].isna().all()
+    assert sig.loc[sig["tod"] < hhmm("11:10"), "er"].isna().all()
+
+
+def test_band_gap_adjust_widens_band_on_gap_days():
+    sig = generate_signals(make_bars(), StrategyConfig(band_gap_adjust=True), prepared=False)
+    base = generate_signals(make_bars(), StrategyConfig(), prepared=False)
+    ok = sig["upper"].notna()
+    assert (sig.loc[ok, "upper"] >= base.loc[ok, "upper"] - 1e-9).all()
+    assert (sig.loc[ok, "lower"] <= base.loc[ok, "lower"] + 1e-9).all()
+
+
+def test_bootstrap_ci_brackets_mean():
+    from strategy import bootstrap_mean_ci
+    r = np.r_[np.full(30, 1.5), np.full(30, -1.0)]
+    lo, hi, p0 = bootstrap_mean_ci(r)
+    assert lo < r.mean() < hi and 0 <= p0 <= 1
+
+
+# --------------------------------------------------------------------------- research: walk-forward / archive
+
+def test_walk_forward_picks_using_train_window_only():
+    from walkforward import make_folds, walk_forward
+    days = pd.bdate_range("2023-01-02", "2024-12-31")
+    rng = np.random.default_rng(0)
+
+    def trades(r_by_year):
+        d = pd.DatetimeIndex(rng.choice(days, size=600)).sort_values()
+        r = np.array([r_by_year[x.year] for x in d]) + rng.normal(0, 0.1, len(d))
+        return pd.DataFrame({"date": d, "r": r, "entry_time": d.tz_localize(NY)})
+
+    tr = {"A": trades({2023: 0.5, 2024: -0.5}), "B": trades({2023: -0.5, 2024: 0.5})}
+    folds = make_folds(days[0], days[-1], 12, 3)
+    assert folds[0][1] == folds[0][2] == pd.Timestamp("2024-02-01")  # test starts where train ends
+    fd, oos = walk_forward(tr, folds, "mean_r", 10)
+    # first fold trains on Feb-2023..Jan-2024 (A dominant) and must pick A even though A loses OOS
+    assert fd.iloc[0]["chosen"] == "A" and fd.iloc[0]["test_net_r"] < 0
+    assert oos["date"].min() >= folds[0][2]
+    for (a, b, c, d), (_, row) in zip(folds, fd.iterrows()):
+        sub = oos[oos["fold"] == row["fold"]]
+        assert ((sub["date"] >= c) & (sub["date"] < d)).all()
+
+
+def test_archive_merge_dedupes_and_keeps_newest(tmp_path):
+    from archive import merge, read_archive
+    idx = pd.date_range("2026-11-02 09:30", periods=4, freq="5min", tz=NY)
+    old = pd.DataFrame({"open": [1, 2, 3, 4.0], "high": 5.0, "low": 0.0, "close": [1, 2, 3, 4.0]}, index=idx)
+    new = pd.DataFrame({"open": [33, 4, 5.0], "high": 5.0, "low": 0.0, "close": [33, 4, 5.0]},
+                       index=idx[2:].append(pd.DatetimeIndex([idx[-1] + pd.Timedelta(minutes=5)])))
+    out = merge(old, new.tz_convert("UTC"))
+    assert len(out) == 5 and out.loc[idx[2], "open"] == 33
+    p = tmp_path / "a.csv"
+    out.rename_axis("datetime").to_csv(p)
+    back = read_archive(p)
+    assert back.index.equals(out.index)
+
+
+def test_dukascopy_decode_roundtrip():
+    import lzma
+    from dukascopy import decode_day
+    day = pd.Timestamp("2024-01-16")
+    rec = np.zeros(2, dtype=[("t", ">i4"), ("o", ">i4"), ("c", ">i4"), ("l", ">i4"), ("h", ">i4"), ("v", ">f4")])
+    rec[0] = (52200, 16778620, 16794765, 16768386, 16797142, 1.5)  # 14:30 UTC = 09:30 ET
+    rec[1] = (52260, 16794765, 16790000, 16785000, 16800000, 2.0)
+    df = decode_day(lzma.compress(rec.tobytes(), format=lzma.FORMAT_ALONE), day, 1000.0)
+    assert df.index[0] == pd.Timestamp("2024-01-16 14:30", tz="UTC")
+    r = df.iloc[0]
+    assert (r["open"], r["high"], r["low"], r["close"]) == (16778.62, 16797.142, 16768.386, 16794.765)

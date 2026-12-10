@@ -30,7 +30,8 @@ VARIANTS = [
 
 METRIC_COLS = [("trades", "Trades"), ("win_pct", "Win %"), ("net_r", "Net R"), ("profit_factor", "PF"),
                ("max_dd_r", "Max DD (R)"), ("max_losing_streak", "Max Lose Streak"),
-               ("avg_win_r", "Avg Win (R)"), ("avg_loss_r", "Avg Loss (R)")]
+               ("avg_win_r", "Avg Win (R)"), ("avg_loss_r", "Avg Loss (R)"),
+               ("mean_r", "Mean R"), ("ci95_lo", "CI95 lo"), ("ci95_hi", "CI95 hi"), ("p_mean_le_0", "P(mean<=0)")]
 
 
 def parse_skip_dates(s: str | None) -> frozenset:

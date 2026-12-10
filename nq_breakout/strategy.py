@@ -32,6 +32,8 @@ def default_slippage(ticker: str) -> float:
         return DEFAULT_SLIPPAGE[t]
     if t.startswith(("NQ", "MNQ")):
         return 0.25
+    if t.startswith(("NDX", "NAS100", "USATECH")):
+        return 1.0  # Nasdaq-100 index CFD points: ~1-2 pt spread, i.e. ~4 NQ ticks per side
     return 0.02
 
 
@@ -66,10 +68,15 @@ class StrategyConfig:
     trend_50dma: bool = False
     sma_len: int = 50
     skip_dates: frozenset = field(default_factory=frozenset)
+    # research options (defaults = baseline rules)
+    gap_mode: str = "none"  # none | neutralize | session
+    band_gap_adjust: bool = False
 
     def __post_init__(self):
         if self.exit_mode not in ("baseline", "hold", "scaleout"):
             raise ValueError(f"unknown exit_mode {self.exit_mode!r}")
+        if self.gap_mode not in ("none", "neutralize", "session"):
+            raise ValueError(f"unknown gap_mode {self.gap_mode!r}")
 
 
 # --------------------------------------------------------------------------- data prep
@@ -157,23 +164,68 @@ def noise_band_avg_move(bars: pd.DataFrame, n_sessions: int) -> tuple[np.ndarray
     return open930, long.reindex(key).to_numpy(dtype=float)
 
 
+def session_gap_offsets(bars: pd.DataFrame) -> np.ndarray:
+    """Cumulative overnight gap (session first open - previous session last close) per bar.
+
+    Subtracting it from prices splices sessions together without their gaps (like a back-adjusted
+    futures series). Causal: a session's offset is known at its first bar's open.
+    """
+    first_open = bars.groupby("session", sort=False)["open"].first()
+    last_close = bars.groupby("session", sort=False)["close"].last()
+    gap = (first_open - last_close.shift(1)).fillna(0.0)
+    cum = gap.cumsum()
+    return cum.reindex(bars["session"]).to_numpy(float)
+
+
+def _er(c: pd.Series, n: int) -> pd.Series:
+    change = (c - c.shift(n)).abs()
+    vol = c.diff().abs().rolling(n, min_periods=n).sum()
+    er = pd.Series(np.where(vol > 0, change / vol.where(vol > 0), 0.0), index=c.index)
+    er[vol.isna()] = np.nan
+    return er
+
+
 def compute_indicators(bars: pd.DataFrame, cfg: StrategyConfig) -> pd.DataFrame:
     """bars: output of prepare_bars. Returns a copy with indicator columns added."""
     df = bars.copy()
     c = df["close"]
-    df["ema"] = c.ewm(span=cfg.ema_len, adjust=False).mean()
-    df["ema_prev"] = df["ema"].shift(1)
-    df["chan_hi"] = df["high"].rolling(cfg.channel_len, min_periods=cfg.channel_len).max().shift(1)
-    df["chan_lo"] = df["low"].rolling(cfg.channel_len, min_periods=cfg.channel_len).min().shift(1)
-    change = (c - c.shift(cfg.er_len)).abs()
-    vol = c.diff().abs().rolling(cfg.er_len, min_periods=cfg.er_len).sum()
-    df["er"] = np.where(vol > 0, change / vol.where(vol > 0), 0.0)
-    df.loc[vol.isna(), "er"] = np.nan
+    if cfg.gap_mode == "neutralize":
+        # indicators on a gap-free spliced series, then shifted into today's price frame
+        g = pd.Series(session_gap_offsets(df), index=df.index)
+        ca, ha, la = c - g, df["high"] - g, df["low"] - g
+        ema_a = ca.ewm(span=cfg.ema_len, adjust=False).mean()
+        df["ema"] = ema_a + g
+        df["ema_prev"] = ema_a.shift(1) + g
+        df["chan_hi"] = ha.rolling(cfg.channel_len, min_periods=cfg.channel_len).max().shift(1) + g
+        df["chan_lo"] = la.rolling(cfg.channel_len, min_periods=cfg.channel_len).min().shift(1) + g
+        df["er"] = _er(ca, cfg.er_len)
+    else:
+        df["ema"] = c.ewm(span=cfg.ema_len, adjust=False).mean()
+        df["ema_prev"] = df["ema"].shift(1)
+        if cfg.gap_mode == "session":
+            grp = df.groupby("session", sort=False)
+            df["chan_hi"] = grp["high"].transform(
+                lambda x: x.rolling(cfg.channel_len, min_periods=cfg.channel_len).max().shift(1))
+            df["chan_lo"] = grp["low"].transform(
+                lambda x: x.rolling(cfg.channel_len, min_periods=cfg.channel_len).min().shift(1))
+            df["er"] = grp["close"].transform(lambda x: _er(x, cfg.er_len))
+        else:
+            df["chan_hi"] = df["high"].rolling(cfg.channel_len, min_periods=cfg.channel_len).max().shift(1)
+            df["chan_lo"] = df["low"].rolling(cfg.channel_len, min_periods=cfg.channel_len).min().shift(1)
+            df["er"] = _er(c, cfg.er_len)
     open930, avg_move = noise_band_avg_move(df, cfg.noise_sessions)
     df["open930"] = open930
     df["avg_move"] = avg_move
-    df["upper"] = open930 * (1.0 + avg_move)
-    df["lower"] = open930 * (1.0 - avg_move)
+    if cfg.band_gap_adjust:
+        # Zarattini/Aziz/Barbon gap adjustment: band anchored at max/min(open, previous close)
+        prev_close = df.groupby("session", sort=False)["close"].last().shift(1)
+        pc = prev_close.reindex(df["session"]).to_numpy(float)
+        pc = np.where(np.isnan(pc), open930, pc)
+        df["upper"] = np.maximum(open930, pc) * (1.0 + avg_move)
+        df["lower"] = np.minimum(open930, pc) * (1.0 - avg_move)
+    else:
+        df["upper"] = open930 * (1.0 + avg_move)
+        df["lower"] = open930 * (1.0 - avg_move)
     df["atr"] = session_wilder_atr(
         df["high"].to_numpy(float), df["low"].to_numpy(float), c.to_numpy(float),
         df["session"].to_numpy(), cfg.atr_len,
@@ -460,6 +512,7 @@ def compute_metrics(trades: pd.DataFrame) -> dict:
         streak = streak + 1 if x <= 0 else 0
         best = max(best, streak)
     pf = gross_win / gross_loss if gross_loss > 0 else (float("inf") if gross_win > 0 else 0.0)
+    lo, hi, p0 = bootstrap_mean_ci(r)
     return {
         "trades": int(n),
         "win_pct": round(100.0 * len(wins) / n, 1) if n else 0.0,
@@ -469,4 +522,20 @@ def compute_metrics(trades: pd.DataFrame) -> dict:
         "max_losing_streak": int(best),
         "avg_win_r": round(float(wins.mean()), 2) if len(wins) else 0.0,
         "avg_loss_r": round(float(losses.mean()), 2) if len(losses) else 0.0,
+        "mean_r": round(float(r.mean()), 3) if n else 0.0,
+        "ci95_lo": lo, "ci95_hi": hi, "p_mean_le_0": p0,
     }
+
+
+def bootstrap_mean_ci(r, n_boot: int = 5000, seed: int = 0):
+    """95% bootstrap interval of mean R per trade and P(mean <= 0). Fixed seed => reproducible."""
+    r = np.asarray(r, float)
+    if len(r) < 2:
+        return (np.nan, np.nan, np.nan)
+    rng = np.random.default_rng(seed)
+    means = np.empty(n_boot)
+    for k in range(0, n_boot, 500):  # chunked to bound memory on multi-year trade lists
+        m = min(500, n_boot - k)
+        means[k:k + m] = r[rng.integers(0, len(r), size=(m, len(r)))].mean(axis=1)
+    lo, hi = np.percentile(means, [2.5, 97.5])
+    return round(float(lo), 3), round(float(hi), 3), round(float((means <= 0).mean()), 3)

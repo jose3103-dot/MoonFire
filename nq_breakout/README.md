@@ -86,3 +86,32 @@ python live_signal.py --skip-dates 2026-12-16             # FOMC day: show check
 - `cache/` holds pickled downloads. Intraday data is refreshed after 1 h in the backtest and 60 s in the live scanner; daily data after 6 h. Use `--refresh` to force a download. If Yahoo fails, the stale cache is used with a warning.
 - Yahoo occasionally serves bad prints. Example: NQ=F on 2026-10-30, the 15:00 bar opened at 29,562 against a prior close of 28,234. `clean_bad_ticks()` repairs a value only when it is more than max(15× the median bar range of the prior 20 bars, 0.5% of price) away from both the prior close and the bar's own close. The check is causal, and the first bar of each session is never touched.
 - NQ=F is a continuous front-month series, so quarterly rolls show up as session gaps. ATR and the noise band are per-session and unaffected. EMA, channel and ER can see the roll jump for a few bars.
+
+## Research tools (branch `claude/research-gap-walkforward`)
+
+Research tooling only. The baseline rules and the V1–V5 results are unchanged: with the same data, `backtest.py` gives byte-identical trades to the committed baseline. The backtest table now adds Mean R, a bootstrap CI95 and P(mean ≤ 0).
+
+| File | Purpose |
+|---|---|
+| `dukascopy.py` | Free, keyless multi-year 1m Nasdaq-100 data (Dukascopy `USATECHIDXUSD` CFD, BID candles). Days are cached under `cache/dukascopy/`, requests are paced, and HTTP 429 triggers backoff. Sessions and early closes come from `exchange_calendars` (NYSE). |
+| `archive.py` | Grows your own exact QQQ / NQ=F 5m history. Run it at least every 4 weeks, because Yahoo only keeps 60 days. |
+| `walkforward.py` | 12-month train / 3-month test walk-forward over V1–V5 + G1–G4. It compares the walk-forward pick with every fixed variant on the same out-of-sample span, and adds bootstrap CIs and net R per calendar year. |
+
+**Opening-gap research variants.** Each one changes only the opening-gap handling and keeps V2's hold-to-close exit:
+
+| Variant | Change | Config flag |
+|---|---|---|
+| G1 | No entries before 10:00 | `entry_start="10:00"` |
+| G2 | EMA, channel and ER computed on a gap-free spliced series, then shifted into today's prices | `gap_mode="neutralize"` |
+| G3 | Channel and ER from today's bars only (earliest channel 10:10, earliest ER 11:10) | `gap_mode="session"` |
+| G4 | Noise band anchored at max/min(open, prior close) | `band_gap_adjust=True` |
+
+All four pass the truncated-vs-full zero-lookahead test.
+
+```bash
+python dukascopy.py --start 2021-01-01 --out data/NDX_1m.csv       # slow on first run (rate-limited); cached after
+python walkforward.py --csv data/NDX_1m.csv --csv-symbol NDX        # 1.0 pt slippage per side by default
+python archive.py                                                   # schedule every ~4 weeks
+```
+
+Caveat: the Dukascopy CFD tracks the Nasdaq-100 cash index. It is not QQQ or NQ: it has no dividends or futures basis, it uses bid prices, and its volume is tick volume. Use it to test whether the rules hold across regimes. Use the archive or paper log for exact-instrument results.
